@@ -568,6 +568,37 @@ def _lookup_clean_text(s):
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _format_phone(raw):
+    s = _lookup_clean_text(raw)
+    if not s:
+        return ""
+    s = re.sub(r"\s*;\s*", "; ", s)
+    if len(s) >= 2 and s[0] == "/" and s[-1] == "/":
+        return s
+    return f"/{s}/"
+
+
+def _extract_en_phone(data):
+    """从有道 JSON 中取英式音标（优先），没有就退回美式音标。"""
+    words = (data.get("ec") or {}).get("word")
+    if isinstance(words, dict):
+        words = [words]
+    if isinstance(words, list) and words:
+        w = words[0]
+        for key in ("ukphone", "usphone", "phone"):
+            phone = _format_phone(w.get(key))
+            if phone:
+                return phone
+    simple_words = (data.get("simple") or {}).get("word")
+    if isinstance(simple_words, list) and simple_words:
+        w = simple_words[0]
+        for key in ("ukphone", "usphone", "phone"):
+            phone = _format_phone(w.get(key))
+            if phone:
+                return phone
+    return ""
+
+
 def _format_en_pos(pos_raw):
     toks = re.findall(r"[A-Za-z]+\.", pos_raw or "")
     if not toks:
@@ -725,6 +756,21 @@ def _parse_zh_word_lookup(data):
     return lines, speech
 
 
+def _lookup_en_phone(word):
+    """查英文词/短语的音标，用于中文词语卡片显示首个英文表达的发音。"""
+    try:
+        r = _SESSION.get(
+            "https://dict.youdao.com/jsonapi",
+            params={"q": word, "lang": "en"},
+            timeout=(2.5, 6.0),
+        )
+        r.raise_for_status()
+        return _extract_en_phone(r.json())
+    except Exception as e:
+        log.info("en phone lookup failed for %r: %r", word, e)
+        return ""
+
+
 def rich_lookup(query, lang):
     """查询单个单词/中文词语的词典释义。失败返回 None，由调用方回退到普通翻译。"""
     try:
@@ -740,13 +786,16 @@ def rich_lookup(query, lang):
             lines = _parse_en_word_lookup(data)
             if not lines:
                 return None
+            phone = _extract_en_phone(data)
             log_t("rich lookup [youdao] en", t0)
-            return {"title": "中文释义", "body": "\n".join(lines), "speech": ""}
+            return {"title": "中文释义", "body": "\n".join(lines), "speech": "", "phone": phone}
         lines, speech = _parse_zh_word_lookup(data)
         if not lines or not speech:
             return None
+        first_en = speech.split(",")[0].strip()
+        phone = _lookup_en_phone(first_en) if first_en else ""
         log_t("rich lookup [youdao] zh", t0)
-        return {"title": "英文释义", "body": "\n".join(lines), "speech": speech}
+        return {"title": "英文释义", "body": "\n".join(lines), "speech": speech, "phone": phone}
     except Exception as e:
         log.info("rich lookup failed: %r", e)
         return None
@@ -912,6 +961,7 @@ class Popup(QWidget):
         self.gen = None
         self.title = "中文翻译"
         self.body = ""
+        self.phone = ""
         self.status = ""
         self.status_color = MUTED
         self.rect = None
@@ -950,6 +1000,13 @@ class Popup(QWidget):
         self.close_btn.setAlignment(Qt.AlignCenter)
         self.close_btn.clicked.connect(self._close_clicked)
         head.addWidget(self.speak_btn, 0, Qt.AlignVCenter)
+        self.phone_lbl = QLabel("")
+        self.phone_lbl.setFont(QFont("Segoe UI", 10))
+        self.phone_lbl.setStyleSheet(f"color: {MUTED}; background: transparent; border: none;")
+        self.phone_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.phone_lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self.phone_lbl.setVisible(False)
+        head.addWidget(self.phone_lbl, 0, Qt.AlignVCenter)
         head.addStretch(1)
         head.addWidget(self.close_btn, 0, Qt.AlignVCenter)
         lay.addLayout(head)
@@ -964,7 +1021,7 @@ class Popup(QWidget):
         lay.addWidget(self.body_lbl)
 
         # 按住卡片或文字区域即可拖动；喇叭按钮和 × 不参与拖动
-        self._drag_widgets = (self.card, self.body_lbl)
+        self._drag_widgets = (self.card, self.body_lbl, self.phone_lbl)
         for w in self._drag_widgets:
             w.installEventFilter(self)
 
@@ -1023,6 +1080,8 @@ class Popup(QWidget):
             self.on_speaker()
 
     def _apply_content(self):
+        self.phone_lbl.setText(self.phone or "")
+        self.phone_lbl.setVisible(bool(self.phone))
         self.body_lbl.setText(self.body)
         self.body_lbl.setMinimumHeight(0)
         self.body_lbl.setMaximumHeight(16777215)
@@ -1094,10 +1153,11 @@ class Popup(QWidget):
         except Exception as e:
             log.info("noactivate failed: %r", e)
 
-    def show_update(self, gen, title, body, status, rect, status_color=MUTED, speaker_on=False):
+    def show_update(self, gen, title, body, status, rect, status_color=MUTED, speaker_on=False, phone=""):
         self.gen = gen
         self.title = title
         self.body = body
+        self.phone = phone or ""
         self.status = status
         self.status_color = status_color
         self._user_pos = None
@@ -1114,13 +1174,15 @@ class Popup(QWidget):
         self._ensure_noactivate()
         self.raise_()
 
-    def update_text(self, gen, body, title=None, rect=None):
+    def update_text(self, gen, body, title=None, rect=None, phone=None):
         if gen != self.gen or not self.visible:
             return
         if title is not None:
             self.title = title
         if rect is not None:
             self.rect = rect
+        if phone is not None:
+            self.phone = phone
         self.body = body
         self._apply_content()
         self._position()
@@ -1467,7 +1529,7 @@ class App:
             _, gen, info = item
             if gen != self.gen:
                 return
-            self.popup.update_text(gen, info.get("body") or "", title=info.get("title"))
+            self.popup.update_text(gen, info.get("body") or "", title=info.get("title"), phone=info.get("phone") or "")
             self.trans_failed = False
             if self.last_lang == "zh":
                 speech = info.get("speech") or ""
