@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Build output
+build/
+dist/
+*.spec.bak
+
+# Runtime / logs
+*.log
+helper.log
+start_out.txt
+start_err.txt
+
+# Local test artifacts
+test_*.py
+test_*.mp3
+screen_*.png
+popup_*.png
+obsidian*.png
+@AutomationLog.txt
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
