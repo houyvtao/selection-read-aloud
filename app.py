@@ -12,7 +12,6 @@
 import asyncio
 import ctypes
 import ctypes.wintypes as wt
-import io
 import json
 import logging
 import math
@@ -32,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 import edge_tts
-import pygame
+import miniaudio
 import requests
 import uiautomation as auto
 from PIL import Image, ImageDraw
@@ -801,20 +800,228 @@ def rich_lookup(query, lang):
         return None
 
 
-# ---------------- 在线神经语音 ----------------
-async def _edge_tts_audio(text):
-    comm = edge_tts.Communicate(text, VOICE, rate="+0%", volume="+0%", pitch="+0Hz")
-    buf = bytearray()
-    async for chunk in comm.stream():
-        if chunk.get("type") == "audio":
-            buf.extend(chunk.get("data", b""))
-    if not buf:
-        raise RuntimeError("no audio received")
-    return bytes(buf)
+# ---------------- 在线神经语音（边收边播） ----------------
+AUDIO_SAMPLE_RATE = 24000
+AUDIO_CHANNELS = 1
+AUDIO_PREFILL_FRAMES = 6144  # 约 256ms，够稳又不会拖慢首音
 
 
-def synth_tts(text):
-    return asyncio.run(_edge_tts_audio(text))
+class _PlaybackCancelled(Exception):
+    pass
+
+
+class TTSReader:
+    """从同一个 TTSStream 里顺序读取音频；已到达的字节立即返回，没有就等。"""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.pos = 0
+
+    def read(self, num_bytes, cancel_event):
+        stream = self.stream
+        with stream.cond:
+            while True:
+                if cancel_event.is_set():
+                    return b""
+                if self.pos < len(stream.buf):
+                    end = min(len(stream.buf), self.pos + num_bytes)
+                    data = bytes(stream.buf[self.pos:end])
+                    self.pos = end
+                    return data
+                if stream.done:
+                    if stream.error is not None:
+                        raise stream.error
+                    return b""
+                stream.cond.wait(0.05)
+
+
+class TTSStream:
+    """单次 Edge TTS 请求：后台持续接收音频，多个播放器可各自从头上读。"""
+
+    def __init__(self, text, voice=VOICE):
+        self.text = text
+        self.voice = voice
+        self.buf = bytearray()
+        self.cond = threading.Condition()
+        self.done = False
+        self.error = None
+        self.cancelled = False
+        self._loop = None
+        self._task = None
+        self._thread = threading.Thread(target=self._run, name="tts-stream", daemon=True)
+        self._thread.start()
+
+    def open_reader(self):
+        return TTSReader(self)
+
+    def is_complete(self):
+        with self.cond:
+            return self.done and self.error is None and bool(self.buf)
+
+    def is_failed(self):
+        with self.cond:
+            return self.done and self.error is not None
+
+    def cancel(self):
+        with self.cond:
+            if self.done:
+                return
+            self.cancelled = True
+            loop = self._loop
+            task = self._task
+            self.cond.notify_all()
+        if loop is not None and task is not None:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
+
+    async def _consume(self):
+        task = asyncio.current_task()
+        with self.cond:
+            self._task = task
+            if self.cancelled:
+                return
+        comm = edge_tts.Communicate(self.text, self.voice, rate="+0%", volume="+0%", pitch="+0Hz")
+        got_audio = False
+        async for chunk in comm.stream():
+            if self.cancelled:
+                break
+            if chunk.get("type") != "audio":
+                continue
+            data = chunk.get("data") or b""
+            if not data:
+                continue
+            got_audio = True
+            with self.cond:
+                if self.cancelled:
+                    break
+                self.buf.extend(data)
+                self.cond.notify_all()
+        if not got_audio and not self.cancelled:
+            raise RuntimeError("no audio received")
+
+    def _run(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        with self.cond:
+            self._loop = loop
+            cancelled = self.cancelled
+        error = None
+        if not cancelled:
+            try:
+                loop.run_until_complete(self._consume())
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                error = e
+        with self.cond:
+            if error is not None and not self.cancelled:
+                self.error = error
+            self.done = True
+            self._loop = None
+            self._task = None
+            self.cond.notify_all()
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        try:
+            loop.close()
+        except Exception:
+            pass
+
+
+class TTSStreamCache:
+    def __init__(self, maxsize=30):
+        self.maxsize = maxsize
+        self.d = OrderedDict()
+        self.lock = threading.Lock()
+
+    def get_or_create(self, text):
+        key = ("tts", text)
+        with self.lock:
+            stream = self.d.get(key)
+            if stream is not None:
+                if not stream.is_failed():
+                    self.d.move_to_end(key)
+                    return stream
+                self.d.pop(key, None)
+            stream = TTSStream(text, VOICE)
+            self.d[key] = stream
+            while len(self.d) > self.maxsize:
+                self.d.popitem(last=False)
+            return stream
+
+    def clear(self):
+        with self.lock:
+            items = list(self.d.values())
+            self.d.clear()
+        for stream in items:
+            stream.cancel()
+
+
+class _LiveMp3Source(miniaudio.StreamableSource):
+    """把 TTSReader 接到 miniaudio 的增量解码器上。"""
+
+    def __init__(self, reader, cancel_event):
+        self.reader = reader
+        self.cancel_event = cancel_event
+        self.error_in_readcallback = None
+
+    def read(self, num_bytes):
+        return self.reader.read(num_bytes, self.cancel_event)
+
+
+class _PcmBuffer:
+    """解码线程写入 PCM，音频回调非阻塞地取走；暂时不够就补静音。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.buf = bytearray()
+        self.played_frames = 0
+        self.underruns = 0
+
+    def write(self, data):
+        with self.lock:
+            self.buf.extend(data)
+
+    def read(self, frames):
+        n_bytes = frames * 2 * AUDIO_CHANNELS
+        with self.lock:
+            if len(self.buf) >= n_bytes:
+                data = bytes(self.buf[:n_bytes])
+                del self.buf[:n_bytes]
+            else:
+                if not self.buf:
+                    self.underruns += 1
+                data = bytes(self.buf)
+                if len(data) < n_bytes:
+                    data += b"\x00" * (n_bytes - len(data))
+                self.buf.clear()
+            self.played_frames += frames
+            return data
+
+    def remaining_bytes(self):
+        with self.lock:
+            return len(self.buf)
+
+
+class PlaybackSession:
+    def __init__(self, stream, gen, token, t0):
+        self.stream = stream
+        self.gen = gen
+        self.token = token
+        self.t0 = t0
+        self.cancel_event = threading.Event()
+        self.pcm = _PcmBuffer()
+        self.source = _LiveMp3Source(stream.open_reader(), self.cancel_event)
+        self.cbgen = None
+        self.device_started = False
+
+    def cancel(self):
+        self.cancel_event.set()
+
 
 
 # ---------------- 缓存 ----------------
@@ -1236,7 +1443,7 @@ class App:
         self._suppress_click_until = 0.0
         self.trans_failed = False
         self.tts_text = None
-        self.tts_future = None
+        self.tts_stream = None
         self.dragging = False
         self.drag_serial = 0
         self.drag_last_text = None
@@ -1257,18 +1464,25 @@ class App:
         self.uiq = queue.Queue()
         self.trans_cache = FutureCache(40)
         self.rich_cache = FutureCache(40)
-        self.tts_cache = FutureCache(30)
+        self.tts_cache = TTSStreamCache(30)
 
         self.popup = Popup(on_close=self.on_close, on_speaker=self.on_speaker)
 
         self.audio_lock = threading.Lock()
-        self.channel = None
-        self.sound = None
+        self.playback = None
+        self.audio_device = None
+        self.audio_error = None
         try:
-            pygame.mixer.init(frequency=24000, size=-16, channels=1, buffer=512)
-            pygame.mixer.set_num_channels(4)
+            self.audio_device = miniaudio.PlaybackDevice(
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=AUDIO_CHANNELS,
+                sample_rate=AUDIO_SAMPLE_RATE,
+                buffersize_msec=80,
+            )
+            log.info("audio device ready backend=%s", self.audio_device.backend)
         except Exception as e:
-            log.info("pygame init failed: %r", e)
+            self.audio_error = e
+            log.info("audio device init failed: %r", e)
 
         # 监听鼠标 / Esc
         self.mouse_listener = mouse.Listener(on_click=self._on_mouse_click)
@@ -1519,8 +1733,8 @@ class App:
             self.trans_failed = False
             if self.last_lang == "zh":
                 self.tts_text = body
-                self.tts_future = self._tts_future(body)
-            if self.speaker_on and not self.play_dispatched and self.tts_future is not None:
+                self.tts_stream = self._tts_stream(body)
+            if self.speaker_on and not self.play_dispatched and self.tts_stream is not None:
                 self._dispatch_playback(gen)
             elif not self.speaker_on:
                 self.popup.update_status(gen, "点喇叭朗读", MUTED)
@@ -1535,8 +1749,8 @@ class App:
                 speech = info.get("speech") or ""
                 if speech:
                     self.tts_text = speech
-                    self.tts_future = self._tts_future(speech)
-            if self.speaker_on and not self.play_dispatched and self.tts_future is not None:
+                    self.tts_stream = self._tts_stream(speech)
+            if self.speaker_on and not self.play_dispatched and self.tts_stream is not None:
                 self._dispatch_playback(gen)
             elif not self.speaker_on:
                 self.popup.update_status(gen, "点喇叭朗读", MUTED)
@@ -1601,9 +1815,8 @@ class App:
         key = ("rich", query, lang)
         return self.rich_cache.get_or_create(key, lambda: rich_lookup(query, lang))
 
-    def _tts_future(self, text):
-        key = ("tts", text)
-        return self.tts_cache.get_or_create(key, lambda: synth_tts(text))
+    def _tts_stream(self, text):
+        return self.tts_cache.get_or_create(text)
 
     def prefetch(self, text):
         """划词过程中提前加载译文和英文语音，不自动播放。"""
@@ -1615,7 +1828,7 @@ class App:
             if query:
                 rf = self._rich_future(query, lang)
                 if lang == "en":
-                    self._tts_future(text)
+                    self._tts_stream(text)
                 else:
                     def after_rich():
                         try:
@@ -1625,14 +1838,14 @@ class App:
                         if token != self.prefetch_token:
                             return
                         if info and info.get("speech"):
-                            self._tts_future(info["speech"])
+                            self._tts_stream(info["speech"])
                         else:
                             self._trans_future(text, target)
                     threading.Thread(target=after_rich, daemon=True).start()
                 return
             tf = self._trans_future(text, target)
             if lang == "en":
-                self._tts_future(text)
+                self._tts_stream(text)
             else:
                 def after_trans():
                     try:
@@ -1640,7 +1853,7 @@ class App:
                     except Exception:
                         return
                     if tr and token == self.prefetch_token:
-                        self._tts_future(tr)
+                        self._tts_stream(tr)
                 threading.Thread(target=after_trans, daemon=True).start()
         except Exception as e:
             log.info("prefetch error: %r", e)
@@ -1667,18 +1880,20 @@ class App:
         self.clear_cache_after_play = False
         self.trans_failed = False
         self.tts_text = None
-        self.tts_future = None
+        self.tts_stream = None
         self.stop_audio()
 
     def stop_audio(self):
+        session = self.playback
+        self.playback = None
+        if session is not None:
+            session.cancel()
         with self.audio_lock:
-            try:
-                if self.channel is not None:
-                    self.channel.stop()
-            except Exception:
-                pass
-            self.channel = None
-            self.sound = None
+            if self.audio_device is not None:
+                try:
+                    self.audio_device.stop()
+                except Exception:
+                    pass
 
     def dismiss_card(self):
         """点空白收起卡片：正在播就让它播完并清缓存；没在播就立即清缓存。"""
@@ -1833,8 +2048,8 @@ class App:
         self.popup.set_speaker(gen, True)
         log.info("speaker on")
         if self.tts_text:
-            # 缓存命中会直接拿到现成 Future；上次失败则这里会重新加载
-            self.tts_future = self._tts_future(self.tts_text)
+            # 复用预取的同一条语音流；上次失败则这里会重新请求
+            self.tts_stream = self._tts_stream(self.tts_text)
             self._dispatch_playback(gen)
         else:
             # 中文选区还没翻译完（或上次翻译失败），等翻译回来后自动接上
@@ -1846,65 +2061,152 @@ class App:
                 self._begin_translation(gen, self.last_text, target)
             self.popup.update_status(gen, "正在翻译…", AMBER)
 
+    def _playback_invalid(self, session):
+        return (
+            session.cancel_event.is_set()
+            or session.gen != self.gen
+            or session.token != self.play_token
+            or self.playback is not session
+        )
+
     def _dispatch_playback(self, gen):
         if gen != self.gen or not self.speaker_on or self.play_dispatched:
             return
-        ff = self.tts_future
-        if ff is None:
+        stream = self.tts_stream
+        if stream is None:
             return
         self.play_dispatched = True
         self.play_token += 1
         token = self.play_token
         t0 = _t()
-        if ff.done():
+        if stream.is_complete():
             self.popup.update_status(gen, "正在朗读…", GREEN)
         else:
             self.popup.update_status(gen, "正在加载语音…", AMBER)
-        threading.Thread(target=self._play_worker, args=(ff, gen, token, t0), daemon=True).start()
+        session = PlaybackSession(stream, gen, token, t0)
+        self.playback = session
+        threading.Thread(target=self._play_worker, args=(session,), daemon=True).start()
 
-    def _play_worker(self, fut, gen, token, t0):
+    def _play_worker(self, session):
+        gen, token, t0 = session.gen, session.token, session.t0
         try:
-            mp3 = fut.result()
+            self._play_stream(session)
+        except _PlaybackCancelled:
+            log.info("playback cancelled")
         except Exception as e:
-            log.info("tts failed: %r", e)
-            if gen == self.gen and token == self.play_token:
+            if self._playback_invalid(session):
+                log.info("playback stopped during error: %r", e)
+            else:
+                log.info("tts/audio failed: %r", e)
                 self.uiq.put(("play_error", gen, token, "朗读失败，再点喇叭重试"))
-            return
-        if gen != self.gen or token != self.play_token:
-            return
-        log_t("tts ready", t0)
-        self.uiq.put(("play_started", gen, token))
-        self._play_audio(mp3, gen, token, t0)
+        finally:
+            with self.audio_lock:
+                if self.playback is session:
+                    if session.device_started and self.audio_device is not None:
+                        try:
+                            self.audio_device.stop()
+                        except Exception:
+                            pass
+                        session.device_started = False
+                    self.playback = None
+            if session.cbgen is not None:
+                try:
+                    session.cbgen.close()
+                except Exception:
+                    pass
+                session.cbgen = None
 
-    def _play_audio(self, mp3, gen, token, t0):
-        with self.audio_lock:
-            if gen != self.gen or token != self.play_token:
-                return
-            try:
-                if self.channel is not None:
-                    self.channel.stop()
-                self.sound = pygame.mixer.Sound(file=io.BytesIO(mp3))
-                self.channel = self.sound.play()
-                if self.channel is None:
-                    raise RuntimeError("no audio channel")
-            except Exception as e:
-                log.info("audio play failed: %r", e)
-                if gen == self.gen and token == self.play_token:
-                    self.uiq.put(("play_error", gen, token, "朗读失败，再点喇叭重试"))
-                return
-            log_t("audio started", t0)
-        while True:
-            if gen != self.gen or token != self.play_token:
-                return
-            try:
-                if self.channel is None or not self.channel.get_busy():
+    def _play_stream(self, session):
+        if self.audio_device is None:
+            raise RuntimeError("audio device unavailable: %r" % (self.audio_error,))
+        pcm = session.pcm
+        gen, token, t0 = session.gen, session.token, session.t0
+
+        def audio_callback():
+            n = yield b""
+            while True:
+                data = pcm.read(n)
+                n = yield data
+
+        cbgen = audio_callback()
+        next(cbgen)
+        session.cbgen = cbgen
+        decoder = None
+        try:
+            decoder = miniaudio.stream_any(
+                session.source,
+                source_format=miniaudio.FileFormat.MP3,
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=AUDIO_CHANNELS,
+                sample_rate=AUDIO_SAMPLE_RATE,
+                frames_to_read=1024,
+            )
+
+            prefill_bytes = AUDIO_PREFILL_FRAMES * 2 * AUDIO_CHANNELS
+            total_frames = 0
+            started = False
+
+            def start_device():
+                nonlocal started
+                if started:
+                    return
+                if self._playback_invalid(session):
+                    raise _PlaybackCancelled()
+                with self.audio_lock:
+                    if self._playback_invalid(session):
+                        raise _PlaybackCancelled()
+                    self.audio_device.start(cbgen)
+                    session.device_started = True
+                started = True
+                self.uiq.put(("play_started", gen, token))
+                log_t("audio started", t0)
+
+            for samples in decoder:
+                if self._playback_invalid(session):
+                    raise _PlaybackCancelled()
+                if not samples:
+                    continue
+                pcm.write(samples.tobytes())
+                total_frames += len(samples) // AUDIO_CHANNELS
+                if not started and pcm.remaining_bytes() >= prefill_bytes:
+                    start_device()
+
+            if self._playback_invalid(session):
+                raise _PlaybackCancelled()
+            if total_frames <= 0:
+                raise RuntimeError("no audio received")
+            if not started:
+                if pcm.remaining_bytes() <= 0:
+                    raise RuntimeError("no audio decoded")
+                start_device()
+
+            while not self._playback_invalid(session):
+                if pcm.remaining_bytes() == 0 and pcm.played_frames >= total_frames:
                     break
-            except Exception:
-                break
-            time.sleep(0.04)
-        if gen == self.gen and token == self.play_token:
-            self.uiq.put(("play_finished", gen, token))
-            log_t("audio finished", t0)
+                time.sleep(0.02)
+            if self._playback_invalid(session):
+                raise _PlaybackCancelled()
+
+            # 最后一段已经交给音频设备，留一点时间让设备缓冲里的尾音播完
+            deadline = time.perf_counter() + 0.2
+            while time.perf_counter() < deadline:
+                if self._playback_invalid(session):
+                    raise _PlaybackCancelled()
+                time.sleep(0.02)
+
+            with self.audio_lock:
+                if self.playback is session and session.device_started:
+                    self.audio_device.stop()
+                    session.device_started = False
+            if not self._playback_invalid(session):
+                self.uiq.put(("play_finished", gen, token))
+                log_t("audio finished", t0)
+        finally:
+            if decoder is not None:
+                try:
+                    decoder.close()
+                except Exception:
+                    pass
 
     def _begin_translation(self, gen, text, target):
         tf = self._trans_future(text, target)
@@ -1958,7 +2260,7 @@ class App:
             status = "正在预加载语音…" if lang == "en" else "正在查找英文表达…"
             if lang == "en":
                 self.tts_text = text
-                self.tts_future = self._tts_future(text)
+                self.tts_stream = self._tts_stream(text)
             self.popup.show_update(gen, title, "正在查询词典…", status, rect, MUTED, speaker_on=False)
             log.info("TRIGGER lang=%s len=%d text=%r (manual play)", lang, len(text), text[:80])
             log.info("word lookup query=%r lang=%s", query, lang)
@@ -1968,7 +2270,7 @@ class App:
         if lang == "en":
             # 英文选区：显示中文翻译，朗读英文原文；立刻后台预加载语音
             self.tts_text = text
-            self.tts_future = self._tts_future(text)
+            self.tts_stream = self._tts_stream(text)
         # 弹出卡片：默认喇叭熄灭、不自动朗读
         self.popup.show_update(gen, title, "正在翻译…", "正在预加载语音…", rect, MUTED, speaker_on=False)
         log.info("TRIGGER lang=%s len=%d text=%r (manual play)", lang, len(text), text[:80])
@@ -1992,7 +2294,10 @@ class App:
         except Exception:
             pass
         try:
-            pygame.mixer.quit()
+            with self.audio_lock:
+                if self.audio_device is not None:
+                    self.audio_device.close()
+                    self.audio_device = None
         except Exception:
             pass
         try:
@@ -2012,7 +2317,10 @@ class App:
 
 def main():
     # 单实例
-    mutex = kernel32.CreateMutexW(None, False, "Local\\ChatGPTReadAloudHelper_SingleInstance")
+    mutex_name = "Local\\ChatGPTReadAloudHelper_SingleInstance"
+    if os.environ.get("SRA_TEST_MUTEX"):
+        mutex_name += "_" + os.environ["SRA_TEST_MUTEX"]
+    mutex = kernel32.CreateMutexW(None, False, mutex_name)
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return
     qt_app = QApplication(sys.argv)

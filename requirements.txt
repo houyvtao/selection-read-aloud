@@ -1,6 +1,6 @@
 PySide6-Essentials>=6.10
 edge-tts>=7.0
-pygame>=2.6
+miniaudio>=1.73
 requests>=2.31
 uiautomation>=2.0.29
 Pillow>=11.0
