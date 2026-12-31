@@ -803,7 +803,7 @@ def rich_lookup(query, lang):
 # ---------------- 在线神经语音（边收边播） ----------------
 AUDIO_SAMPLE_RATE = 24000
 AUDIO_CHANNELS = 1
-AUDIO_PREFILL_FRAMES = 6144  # 约 256ms，够稳又不会拖慢首音
+AUDIO_PREFILL_FRAMES = 11520  # 480ms：覆盖 WASAPI 开播时连续 4 块 80ms 的预取，留足余量防首句卡顿
 
 
 class _PlaybackCancelled(Exception):

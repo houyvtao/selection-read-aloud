@@ -8,7 +8,7 @@
 
 ## 下载使用
 
-不想折腾 Python 的话，直接去 [Releases](https://github.com/houyvtao/selection-read-aloud/releases/latest) 下载最新的 `SelectionReadAloud-v0.1.2-win64.zip`，解压后双击 `SelectionReadAloud.exe`。只支持 Windows 10 / 11，需要联网；程序没有代码签名，首次运行 Windows 可能弹 SmartScreen 提示，点“更多信息 → 仍要运行”即可。
+不想折腾 Python 的话，直接去 [Releases](https://github.com/houyvtao/selection-read-aloud/releases/latest) 下载最新的 `SelectionReadAloud-v0.1.3-win64.zip`，解压后双击 `SelectionReadAloud.exe`。只支持 Windows 10 / 11，需要联网；程序没有代码签名，首次运行 Windows 可能弹 SmartScreen 提示，点“更多信息 → 仍要运行”即可。
 
 ## 它能做什么
 
