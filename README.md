@@ -1,10 +1,14 @@
 # 划词朗读小玩具（Selection Read Aloud）
 
-一个给英语学习用的 Windows 桌面小工具：在 ChatGPT、Obsidian 或豆包里用鼠标选中文字，旁边会弹出一个小卡片，中英互译并朗读英文。定位就是自用、好玩、够快，不是商业软件。
+一个给英语学习用的 Windows 桌面划词翻译与朗读小工具：在 ChatGPT、Obsidian 或豆包里用鼠标选中文字，旁边会弹出一个小卡片，中英互译并朗读英文；双击单词还能看音标和简洁释义。适合背单词、练雅思听力、准备四六级和考研英语，也适合读英文材料时随手查词、听发音。定位就是自用、好玩、够快，不是商业软件。
 
 ![选中英文单词并朗读](docs/demo-en.png)
 
 ![选中中文词语显示英文表达](docs/demo-zh.png)
+
+## 下载使用
+
+不想折腾 Python 的话，直接去 [Releases](https://github.com/houyvtao/selection-read-aloud/releases/latest) 下载最新的 `SelectionReadAloud-v0.1.1-win64.zip`，解压后双击 `SelectionReadAloud.exe`。只支持 Windows 10 / 11，需要联网；程序没有代码签名，首次运行 Windows 可能弹 SmartScreen 提示，点“更多信息 → 仍要运行”即可。
 
 ## 它能做什么
 
