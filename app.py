@@ -1152,11 +1152,31 @@ class SpeakerButton(QPushButton):
             )
 
 
+class CopyButton(QPushButton):
+    """复制当前选中原文，并收起卡片。"""
+
+    def __init__(self, on_click):
+        super().__init__("复制")
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+        self.setFixedHeight(28)
+        self.setMinimumWidth(48)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setToolTip("复制选中的原文并收起卡片")
+        self.setStyleSheet(
+            f"QPushButton {{ color: #D2D2D8; background-color: #3A3A40; "
+            f"border: 1px solid #55555C; border-radius: 13px; padding: 2px 10px; "
+            f"font-family: 'Microsoft YaHei UI'; font-size: 9pt; }}"
+            f"QPushButton:hover {{ background-color: #47474E; }}"
+        )
+        self.clicked.connect(on_click)
+
+
 class Popup(QWidget):
-    def __init__(self, on_close, on_speaker):
+    def __init__(self, on_close, on_speaker, on_copy):
         super().__init__(None)
         self.on_close = on_close
         self.on_speaker = on_speaker
+        self.on_copy = on_copy
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
         )
@@ -1207,6 +1227,8 @@ class Popup(QWidget):
         self.close_btn.setAlignment(Qt.AlignCenter)
         self.close_btn.clicked.connect(self._close_clicked)
         head.addWidget(self.speak_btn, 0, Qt.AlignVCenter)
+        self.copy_btn = CopyButton(self._copy_clicked)
+        head.addWidget(self.copy_btn, 0, Qt.AlignVCenter)
         self.phone_lbl = QLabel("")
         self.phone_lbl.setFont(QFont("Segoe UI", 10))
         self.phone_lbl.setStyleSheet(f"color: {MUTED}; background: transparent; border: none;")
@@ -1285,6 +1307,10 @@ class Popup(QWidget):
     def _speaker_clicked(self):
         if self.visible:
             self.on_speaker()
+
+    def _copy_clicked(self):
+        if self.visible:
+            self.on_copy()
 
     def _apply_content(self):
         self.phone_lbl.setText(self.phone or "")
@@ -1466,7 +1492,7 @@ class App:
         self.rich_cache = FutureCache(40)
         self.tts_cache = TTSStreamCache(30)
 
-        self.popup = Popup(on_close=self.on_close, on_speaker=self.on_speaker)
+        self.popup = Popup(on_close=self.on_close, on_speaker=self.on_speaker, on_copy=self.on_copy)
 
         self.audio_lock = threading.Lock()
         self.playback = None
@@ -1894,6 +1920,30 @@ class App:
                     self.audio_device.stop()
                 except Exception:
                     pass
+
+    def on_copy(self):
+        """复制当前选中的原文并收起卡片，同时清掉选区高亮；正在朗读则继续播完。"""
+        if not self.popup.visible:
+            return
+        text = self.last_text or ""
+        try:
+            QGuiApplication.clipboard().setText(text)
+        except Exception as e:
+            log.info("copy selected text failed: %r", e)
+        was_visible = self.popup.visible
+        self._suppress_click_until = _t() + 0.4
+        self.prefetch_token += 1
+        if self.speaker_on:
+            self.clear_cache_after_play = True
+            self.popup.hide_popup()
+            log.info("copy -> hide card, audio continues (len=%d)", len(text))
+        else:
+            self._abort_current()
+            self._clear_caches()
+            self.popup.hide_popup()
+            log.info("copy -> hide card, caches cleared (len=%d)", len(text))
+        if was_visible:
+            QTimer.singleShot(40, self._clear_selection_after_close)
 
     def dismiss_card(self):
         """点空白收起卡片：正在播就让它播完并清缓存；没在播就立即清缓存。"""
