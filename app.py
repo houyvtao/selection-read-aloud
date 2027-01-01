@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""ChatGPT / Obsidian / 豆包桌面端划词朗读助手。
+"""ChatGPT / Obsidian / 豆包桌面端 / Edge 浏览器划词朗读助手。
 
-只监听 ChatGPT.exe / Obsidian.exe / Doubao.exe 窗口内的鼠标划词/双击选词：
+只监听 ChatGPT.exe / Obsidian.exe / Doubao.exe / msedge.exe 窗口内的鼠标划词/双击选词：
 - 检测到选区就在选区旁弹出深色小窗，默认静音，不自动朗读；
 - 选中英文：小窗显示中文翻译，后台预加载英文原文语音；
 - 选中中文：小窗显示英文翻译，后台预加载英文译文语音；
 - 顶部只有一个喇叭切换按钮：点亮即从头朗读英文，再点熄灭立即停止；
 - 按住卡片可拖动位置；点空白处卡片收起（播放中则让声音继续播完再清缓存）；
-- 点 × 关闭并同步清掉当前应用的选区高亮；Esc 关闭并停止朗读。
+- 点 × 关闭并同步清掉当前应用的选区高亮；Esc 关闭并停止朗读；
+- 托盘右键菜单里可以单独勾选每个应用是否生效。
 """
 import asyncio
 import ctypes
@@ -57,6 +58,7 @@ gdi32 = ctypes.windll.gdi32
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ChatGPTReadAloud")
 os.makedirs(LOG_DIR, exist_ok=True)
 LOG_PATH = os.path.join(LOG_DIR, "helper.log")
+SETTINGS_PATH = os.path.join(LOG_DIR, "settings.json")
 logging.basicConfig(
     filename=LOG_PATH,
     level=logging.INFO,
@@ -111,8 +113,48 @@ def window_process_name(hwnd):
         kernel32.CloseHandle(h)
 
 
-TARGET_PROCESSES = ("chatgpt.exe", "obsidian.exe", "doubao.exe")
+# 可单独开关的目标应用：key、托盘菜单显示名、对应进程名
+TARGET_APPS = (
+    ("chatgpt", "ChatGPT", ("chatgpt.exe",)),
+    ("obsidian", "Obsidian", ("obsidian.exe",)),
+    ("doubao", "豆包", ("doubao.exe",)),
+    ("edge", "浏览器（Edge）", ("msedge.exe",)),
+)
+PROCESS_TARGET = {proc: key for key, _, procs in TARGET_APPS for proc in procs}
+TARGET_PROCESSES = tuple(PROCESS_TARGET)
 UIA_PROCESSES = ("chatgpt.exe", "doubao.exe")
+
+# 勾选状态（True=启用）；启动时从 settings.json 读取，托盘菜单点击后写回
+_enabled_targets = {key: True for key, _, _ in TARGET_APPS}
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception as e:
+        log.info("load settings failed: %r", e)
+        return
+    targets = data.get("targets") if isinstance(data, dict) else None
+    if isinstance(targets, dict):
+        for key, _, _ in TARGET_APPS:
+            if key in targets:
+                _enabled_targets[key] = bool(targets[key])
+
+
+def save_settings():
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump({"targets": _enabled_targets}, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log.info("save settings failed: %r", e)
+
+
+def is_target_enabled(proc):
+    key = PROCESS_TARGET.get(proc)
+    return bool(key and _enabled_targets.get(key, True))
 
 
 def foreground_process_name():
@@ -127,7 +169,7 @@ def is_chatgpt_foreground():
 
 
 def is_target_foreground():
-    return foreground_process_name() in TARGET_PROCESSES
+    return is_target_enabled(foreground_process_name())
 
 
 def get_work_area():
@@ -252,7 +294,69 @@ def query_uia_selection(hwnd=None):
         return False, None
 
 
-# ---------------- Obsidian 选区读取（Ctrl+C + 剪贴板） ----------------
+def edge_document_rect(hwnd):
+    """返回 Edge 网页内容区（不包含标签栏、地址栏等浏览器界面）的屏幕矩形；拿不到返回 None。"""
+    init_uia()
+    try:
+        with _ui_lock:
+            root = auto.ControlFromHandle(hwnd)
+            if not root:
+                return None
+            doc = root.DocumentControl(searchDepth=8)
+            if not doc:
+                doc = _find_document_control(root, max_depth=12)
+            if not doc:
+                return None
+            r = doc.BoundingRectangle
+            if r and r.right - r.left > 80 and r.bottom - r.top > 80:
+                return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception as e:
+        log.info("edge document rect failed: %r", e)
+    return None
+
+
+def point_in_rect(x, y, rect):
+    return bool(rect and rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3])
+
+
+# 鼠标指针样式（用来在 Edge 页面里挑一块不会点到链接/按钮的空白处）
+_IDC_ARROW = 32512
+_IDC_IBEAM = 32513
+_IDC_HAND = 32649
+
+
+class _CURSORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("flags", wt.DWORD), ("hCursor", wt.HANDLE), ("ptScreenPos", wt.POINT)]
+
+
+user32.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+user32.LoadCursorW.restype = wt.HANDLE
+user32.GetCursorInfo.argtypes = [ctypes.c_void_p]
+user32.GetCursorInfo.restype = wt.BOOL
+_CURSOR_HANDLES = {}
+for _name, _cid in (("arrow", _IDC_ARROW), ("ibeam", _IDC_IBEAM), ("hand", _IDC_HAND)):
+    try:
+        _CURSOR_HANDLES[_name] = user32.LoadCursorW(None, ctypes.c_void_p(_cid))
+    except Exception:
+        pass
+
+
+def cursor_kind():
+    """返回当前鼠标指针样式：arrow / ibeam / hand / other。"""
+    try:
+        ci = _CURSORINFO()
+        ci.cbSize = ctypes.sizeof(_CURSORINFO)
+        if not user32.GetCursorInfo(ctypes.byref(ci)):
+            return "other"
+        for name, h in _CURSOR_HANDLES.items():
+            if h and ci.hCursor == h:
+                return name
+    except Exception:
+        pass
+    return "other"
+
+
+# ---------------- Obsidian / Edge 选区读取（Ctrl+C + 剪贴板） ----------------
 # Obsidian 的编辑区是 WebView，UIA TextPattern 返回 None，所以改用一次 Ctrl+C 读取
 # 当前选区；读完立刻把用户原来的剪贴板内容完整恢复。只有鼠标拖拽或双击/三击
 # 这类“选区手势”才会走这里，单击不会触发（Obsidian 空选区按 Ctrl+C 会复制整行）。
@@ -322,9 +426,9 @@ def _clone_mime(md):
 
 
 def read_selection_via_clipboard(hwnd):
-    """用 Ctrl+C 读取 Obsidian/豆包小窗口当前选区并瞬间恢复原剪贴板，返回原始文本。"""
+    """用 Ctrl+C 读取 Obsidian / 豆包小窗口 / Edge 网页当前选区并瞬间恢复原剪贴板，返回原始文本。"""
     try:
-        if window_process_name(hwnd) not in ("obsidian.exe", "doubao.exe"):
+        if window_process_name(hwnd) not in ("obsidian.exe", "doubao.exe", "msedge.exe"):
             return ""
     except Exception:
         return ""
@@ -369,6 +473,15 @@ def clean_markdown_text(text):
     text = re.sub(r"(?m)^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+)", "", text)
     text = re.sub(r"<[^>]+>", "", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def clean_web_text(text):
+    """网页里复制出来的文字只做轻量清理（不按 Markdown 规则删字符）。"""
+    text = (text or "").replace("\u00a0", " ").replace("\u200b", "").replace("\ufeff", "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -1524,7 +1637,7 @@ class App:
         self.poll_timer.setInterval(15)
         self.poll_timer.timeout.connect(self._tick)
         self.poll_timer.start()
-        log.info("helper started, pid=%s", os.getpid())
+        log.info("helper started, pid=%s targets=%s", os.getpid(), _enabled_targets)
 
     # ---- 托盘 ----
     def _tray_image(self):
@@ -1538,21 +1651,48 @@ class App:
             d.arc((40 - r, 32 - r, 40 + r, 32 + r), start=-50, end=50, fill=(255, 255, 255, 255), width=3)
         return img
 
+    def _tray_tooltip(self):
+        names = [label for key, label, _ in TARGET_APPS if _enabled_targets.get(key, True)]
+        if names:
+            return "划词朗读（已启用：" + " / ".join(names) + "）"
+        return "划词朗读（未启用任何应用）"
+
     def _start_tray(self):
-        def on_toggle(icon, item):
+        def on_toggle_pause(icon, item):
             self.evq.put(("toggle_pause",))
 
         def on_quit(icon, item):
             self.evq.put(("quit",))
 
-        menu = pystray.Menu(
-            pystray.MenuItem(lambda item: "恢复划词朗读" if self.paused else "暂停划词朗读", on_toggle),
-            pystray.MenuItem("ChatGPT / Obsidian / 豆包桌面端生效", None, enabled=False),
+        def make_target_toggle(key):
+            def on_toggle_target(icon, item):
+                self.evq.put(("toggle_target", key))
+            return on_toggle_target
+
+        items = [
+            pystray.MenuItem(lambda item: "恢复划词朗读" if self.paused else "暂停划词朗读", on_toggle_pause),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("退出", on_quit),
-        )
-        self.tray = pystray.Icon(APP_NAME, self._tray_image(), "划词朗读（ChatGPT / Obsidian / 豆包生效）", menu)
+        ]
+        for key, label, _ in TARGET_APPS:
+            items.append(pystray.MenuItem(
+                label,
+                make_target_toggle(key),
+                checked=(lambda item, k=key: bool(_enabled_targets.get(k, True))),
+            ))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem("退出", on_quit))
+        menu = pystray.Menu(*items)
+        self.tray = pystray.Icon(APP_NAME, self._tray_image(), self._tray_tooltip(), menu)
         threading.Thread(target=self.tray.run, daemon=True).start()
+
+    def _refresh_tray(self):
+        if self.tray is None:
+            return
+        try:
+            self.tray.title = self._tray_tooltip()
+            self.tray.update_menu()
+        except Exception as e:
+            log.info("tray refresh failed: %r", e)
 
     # ---- 输入监听（后台线程 -> 队列） ----
     def _on_mouse_click(self, x, y, button, pressed):
@@ -1586,6 +1726,13 @@ class App:
                 self._abort_current()
                 self.popup.hide_popup()
             log.info("paused=%s", self.paused)
+            self._refresh_tray()
+        elif kind == "toggle_target":
+            key = ev[1]
+            _enabled_targets[key] = not _enabled_targets.get(key, True)
+            save_settings()
+            self._refresh_tray()
+            log.info("target %s enabled=%s", key, _enabled_targets[key])
         elif kind == "quit":
             self.shutdown()
         elif kind == "esc":
@@ -1657,8 +1804,10 @@ class App:
         if self.paused or not self.dragging or serial != self.drag_serial:
             return
         proc = foreground_process_name()
-        if proc == "obsidian.exe":
-            # Obsidian 选区要等松开鼠标后走一次 Ctrl+C，拖动过程中不轮询
+        if not is_target_enabled(proc):
+            return
+        if proc in ("obsidian.exe", "msedge.exe"):
+            # Obsidian / Edge 选区要等松开鼠标后走一次 Ctrl+C，拖动过程中不轮询
             return
         if proc == "doubao.exe" and self._drag_hwnd not in self.uia_supported_hwnds:
             # 豆包小对话窗口没有 UIA TextPattern，拖动时也不轮询，松开后再走剪贴板
@@ -1676,6 +1825,21 @@ class App:
             return
         proc = foreground_process_name()
         hwnd = user32.GetForegroundWindow()
+        if not is_target_enabled(proc):
+            if self.popup.visible:
+                log.info("click outside enabled target app -> dismiss card")
+                self.dismiss_card()
+            return
+        if proc == "msedge.exe":
+            # 只处理网页内容区里的选区；地址栏、标签栏这些浏览器界面不触发
+            rect = edge_document_rect(hwnd)
+            if rect and self._down_pos and not point_in_rect(self._down_pos[0], self._down_pos[1], rect):
+                log.info("edge click outside page content -> skip %s", self._down_pos)
+                if self.popup.visible:
+                    self.dismiss_card()
+                return
+            self._finalize_clipboard_selection(hwnd, "edge")
+            return
         if proc == "obsidian.exe":
             self._finalize_clipboard_selection(hwnd, "obsidian")
             return
@@ -1721,7 +1885,10 @@ class App:
                 self.dismiss_card()
             return
         raw = read_selection_via_clipboard(hwnd)
-        text = clean_markdown_text(raw) if raw else ""
+        if raw:
+            text = clean_web_text(raw) if app_key == "edge" else clean_markdown_text(raw)
+        else:
+            text = ""
         log.info("%s selection gesture=%s raw=%r cleaned=%r",
                  app_key, "double" if is_multi else "drag", (raw or "")[:70], text[:70])
         if not text:
@@ -2020,14 +2187,77 @@ class App:
             log.info("doubao mini blank click failed: %r", e)
             return False
 
+    def _click_edge_blank(self, hwnd):
+        """Edge 网页里方向键收不起选区，只能像用户点一下页面空白处那样清掉高亮。
+        先移过去看光标样式：手型（链接/按钮）一律避开，优先找背景空白，其次普通文字。"""
+        rect = edge_document_rect(hwnd)
+        if not rect:
+            return False
+        left, top, right, bottom = rect
+        w, h = right - left, bottom - top
+        if w < 120 or h < 120:
+            return False
+        cx, cy = (left + right) // 2, (top + bottom) // 2
+        # 从页面底部、右侧这些最可能是空白的地方开始试，右边留 36px 躲开滚动条
+        candidates = [
+            (cx, bottom - 30),
+            (left + 36, bottom - 30),
+            (right - 36, bottom - 30),
+            (right - 36, cy),
+            (left + 36, cy),
+            (right - 36, top + 36),
+            (left + 36, top + 36),
+            (cx, top + 30),
+        ]
+        pt0 = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(pt0))
+        try:
+            chosen = None
+            for want in ("arrow", "ibeam"):
+                for (x, y) in candidates:
+                    user32.SetCursorPos(int(x), int(y))
+                    time.sleep(0.035)
+                    if cursor_kind() == want:
+                        chosen = (x, y)
+                        break
+                if chosen:
+                    break
+            if chosen is None:
+                return False
+            self._suppress_click_until = _t() + 0.5
+            user32.SetCursorPos(int(chosen[0]), int(chosen[1]))
+            time.sleep(0.02)
+            user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+            time.sleep(0.02)
+            user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+            time.sleep(0.02)
+            log.info("edge blank click at %s", chosen)
+            return True
+        except Exception as e:
+            log.info("edge blank click failed: %r", e)
+            return False
+        finally:
+            try:
+                user32.SetCursorPos(pt0.x, pt0.y)
+            except Exception:
+                pass
+
     def _clear_selection_after_close(self):
         """点 × 关闭小窗后清掉当前应用选区：
-        ChatGPT / 豆包主窗口走 UIA TextPattern；Obsidian 与豆包小窗口走各自的空白点击。"""
+        ChatGPT / 豆包主窗口走 UIA TextPattern；Obsidian / Edge 与豆包小窗口走各自的空白点击。"""
         try:
             hwnd = user32.GetForegroundWindow()
             if not hwnd:
                 return
             proc = window_process_name(hwnd)
+            if proc == "msedge.exe":
+                if not is_target_enabled(proc):
+                    return
+                if self._click_edge_blank(hwnd):
+                    log.info("selection cleared via blank click (edge)")
+                else:
+                    log.info("edge selection clear skipped: no safe blank spot")
+                return
             if proc == "obsidian.exe":
                 if obsidian_is_reading_mode(hwnd):
                     self._click_obsidian_blank(hwnd)
@@ -2373,6 +2603,7 @@ def main():
     mutex = kernel32.CreateMutexW(None, False, mutex_name)
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return
+    load_settings()
     qt_app = QApplication(sys.argv)
     qt_app.setQuitOnLastWindowClosed(False)
     app = App(qt_app)
