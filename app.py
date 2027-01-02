@@ -28,7 +28,9 @@ from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame,
+    QGraphicsDropShadowEffect, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QSizePolicy, QVBoxLayout, QWidget,
 )
 
 import edge_tts
@@ -39,9 +41,14 @@ from PIL import Image, ImageDraw
 from pynput import keyboard, mouse
 import pystray
 
+from tencent_tts import (
+    DEFAULT_VOICE_TYPE, VOICE_OPTIONS, safe_error, stream_tencent_tts,
+    synthesize_tencent_bytes, voice_label,
+)
+
 # ---------------- 基础设置 ----------------
 APP_NAME = "ChatGPT划词朗读"
-VOICE = "en-GB-HollieNeural"
+EDGE_VOICE = "en-GB-HollieNeural"
 BG = "#2B2B2E"
 BORDER = "#46464B"
 TEXT = "#F3F3F5"
@@ -127,6 +134,69 @@ UIA_PROCESSES = ("chatgpt.exe", "doubao.exe")
 # 勾选状态（True=启用）；启动时从 settings.json 读取，托盘菜单点击后写回
 _enabled_targets = {key: True for key, _, _ in TARGET_APPS}
 
+# 语音服务设置：默认腾讯云精品音色；没有填写腾讯云密钥时自动退回 Edge 免费语音
+_tts_config = {
+    "provider": "tencent",
+    "secret_id": "",
+    "secret_key": "",
+    "app_id": "",
+    "voice_type": DEFAULT_VOICE_TYPE,
+    "speed": 0.0,
+    "volume": 0.0,
+    "fallback_edge": True,
+}
+
+
+def tencent_configured(cfg=None):
+    cfg = cfg or _tts_config
+    return bool(
+        str(cfg.get("provider") or "") == "tencent"
+        and str(cfg.get("secret_id") or "").strip()
+        and str(cfg.get("secret_key") or "").strip()
+        and str(cfg.get("app_id") or "").strip().isdigit()
+    )
+
+
+def tts_config_snapshot():
+    cfg = dict(_tts_config)
+    if cfg.get("provider") != "edge" and not tencent_configured(cfg):
+        cfg["provider"] = "edge"
+    return cfg
+
+
+def validate_tts_config(cfg):
+    if cfg.get("provider") == "tencent":
+        if not str(cfg.get("secret_id") or "").strip() or not str(cfg.get("secret_key") or "").strip():
+            return "请填写腾讯云 SecretId 和 SecretKey。"
+        if not str(cfg.get("app_id") or "").strip().isdigit():
+            return "AppId 应为腾讯云控制台「API 密钥管理」页面显示的纯数字账号 AppID。"
+    return ""
+
+
+def _normalize_tts_config(raw):
+    cfg = dict(_tts_config)
+    if not isinstance(raw, dict):
+        return cfg
+    provider = str(raw.get("provider") or cfg["provider"]).strip().lower()
+    cfg["provider"] = provider if provider in ("tencent", "edge") else "tencent"
+    cfg["secret_id"] = str(raw.get("secret_id") or "").strip()
+    cfg["secret_key"] = str(raw.get("secret_key") or "").strip()
+    cfg["app_id"] = str(raw.get("app_id") or "").strip()
+    try:
+        cfg["voice_type"] = int(raw.get("voice_type") or DEFAULT_VOICE_TYPE)
+    except (TypeError, ValueError):
+        cfg["voice_type"] = DEFAULT_VOICE_TYPE
+    try:
+        cfg["speed"] = max(-2.0, min(6.0, float(raw.get("speed") or 0.0)))
+    except (TypeError, ValueError):
+        cfg["speed"] = 0.0
+    try:
+        cfg["volume"] = max(-10.0, min(10.0, float(raw.get("volume") or 0.0)))
+    except (TypeError, ValueError):
+        cfg["volume"] = 0.0
+    cfg["fallback_edge"] = bool(raw.get("fallback_edge", True))
+    return cfg
+
 
 def load_settings():
     try:
@@ -137,17 +207,31 @@ def load_settings():
     except Exception as e:
         log.info("load settings failed: %r", e)
         return
-    targets = data.get("targets") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return
+    targets = data.get("targets")
     if isinstance(targets, dict):
         for key, _, _ in TARGET_APPS:
             if key in targets:
                 _enabled_targets[key] = bool(targets[key])
+    tts = data.get("tts")
+    if isinstance(tts, dict):
+        _tts_config.update(_normalize_tts_config(tts))
+    log.info(
+        "settings loaded: targets=%s tts_provider=%s voice=%s tencent_ready=%s fallback_edge=%s",
+        _enabled_targets, _tts_config.get("provider"), _tts_config.get("voice_type"),
+        tencent_configured(), _tts_config.get("fallback_edge"),
+    )
 
 
 def save_settings():
     try:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-            json.dump({"targets": _enabled_targets}, f, ensure_ascii=False, indent=2)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        data = {"targets": _enabled_targets, "tts": _tts_config}
+        tmp_path = SETTINGS_PATH + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, SETTINGS_PATH)
     except Exception as e:
         log.info("save settings failed: %r", e)
 
@@ -916,7 +1000,11 @@ def rich_lookup(query, lang):
 # ---------------- 在线神经语音（边收边播） ----------------
 AUDIO_SAMPLE_RATE = 24000
 AUDIO_CHANNELS = 1
-AUDIO_PREFILL_FRAMES = 11520  # 480ms：覆盖 WASAPI 开播时连续 4 块 80ms 的预取，留足余量防首句卡顿
+# 腾讯云首包约 0.4~0.5s、整体合成速度约为实时的 1.8~3 倍；先攒 1 秒音频再开播，
+# 既不会明显拖慢首音，也能把网络小抖动完全吃掉。
+AUDIO_PREFILL_FRAMES = 24000  # 1000ms
+AUDIO_LOW_FRAMES = 4800  # 200ms：低于这个水位就暂停设备，等重新攒够再继续
+AUDIO_RESUME_FRAMES = 19200  # 800ms：欠载暂停后重新攒到 0.8 秒再恢复
 
 
 class _PlaybackCancelled(Exception):
@@ -949,11 +1037,18 @@ class TTSReader:
 
 
 class TTSStream:
-    """单次 Edge TTS 请求：后台持续接收音频，多个播放器可各自从头上读。"""
+    """一次朗读请求的音频流：后台接收 MP3 字节，多个播放器可各自从头上读。
 
-    def __init__(self, text, voice=VOICE):
+    默认走腾讯云实时语音合成（WebSocket 流式）；腾讯云失败且还没有任何音频时，
+    可自动回退到 Edge 免费 TTS。每个流在创建时锁定当时的语音配置快照。
+    """
+
+    def __init__(self, text, config):
         self.text = text
-        self.voice = voice
+        self.config = dict(config)
+        self.requested_provider = self.config.get("provider") or "edge"
+        self.provider_used = None
+        self.stats = {}
         self.buf = bytearray()
         self.cond = threading.Condition()
         self.done = False
@@ -989,13 +1084,69 @@ class TTSStream:
             except RuntimeError:
                 pass
 
+    def _append_audio(self, data):
+        if not data:
+            return
+        with self.cond:
+            if self.cancelled:
+                return
+            self.buf.extend(data)
+            self.cond.notify_all()
+
     async def _consume(self):
         task = asyncio.current_task()
         with self.cond:
             self._task = task
             if self.cancelled:
                 return
-        comm = edge_tts.Communicate(self.text, self.voice, rate="+0%", volume="+0%", pitch="+0Hz")
+        cfg = self.config
+        want_tencent = cfg.get("provider") == "tencent" and tencent_configured(cfg)
+        if want_tencent:
+            try:
+                await self._consume_tencent(cfg)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if self.cancelled:
+                    return
+                safe = safe_error(e, cfg)
+                with self.cond:
+                    partial = bool(self.buf) or int(self.stats.get("frames", 0)) > 0
+                log.info(
+                    "tencent tts failed chars=%d partial=%s err=%s",
+                    len(self.text), partial, safe,
+                )
+                if partial or not cfg.get("fallback_edge", True):
+                    raise RuntimeError(safe) from None
+                log.info("falling back to Edge TTS chars=%d", len(self.text))
+        await self._consume_edge()
+
+    async def _consume_tencent(self, cfg):
+        t0 = _t()
+
+        def on_audio(data):
+            self._append_audio(data)
+
+        stats = await stream_tencent_tts(
+            self.text, cfg, on_audio, is_cancelled=lambda: self.cancelled,
+        )
+        self.stats = dict(stats)
+        self.provider_used = "tencent"
+        if self.cancelled:
+            return
+        if not stats.get("bytes"):
+            raise RuntimeError("tencent tts returned no audio")
+        log.info(
+            "tencent tts done chars=%d voice=%s chunks=%s attempts=%s bytes=%s frames=%s first_audio_ms=%s total_ms=%s wall_ms=%d",
+            len(self.text), cfg.get("voice_type"), stats.get("chunks"), stats.get("attempts"),
+            stats.get("bytes"), stats.get("frames"), stats.get("first_audio_ms"),
+            stats.get("total_ms"), round((_t() - t0) * 1000),
+        )
+
+    async def _consume_edge(self):
+        self.provider_used = "edge"
+        comm = edge_tts.Communicate(self.text, EDGE_VOICE, rate="+0%", volume="+0%", pitch="+0Hz")
         got_audio = False
         async for chunk in comm.stream():
             if self.cancelled:
@@ -1006,11 +1157,7 @@ class TTSStream:
             if not data:
                 continue
             got_audio = True
-            with self.cond:
-                if self.cancelled:
-                    break
-                self.buf.extend(data)
-                self.cond.notify_all()
+            self._append_audio(data)
         if not got_audio and not self.cancelled:
             raise RuntimeError("no audio received")
 
@@ -1051,8 +1198,19 @@ class TTSStreamCache:
         self.d = OrderedDict()
         self.lock = threading.Lock()
 
+    @staticmethod
+    def _config_key(cfg):
+        return (
+            cfg.get("provider"),
+            int(cfg.get("voice_type") or DEFAULT_VOICE_TYPE) if cfg.get("provider") == "tencent" else EDGE_VOICE,
+            round(float(cfg.get("speed") or 0.0), 2),
+            round(float(cfg.get("volume") or 0.0), 2),
+            str(cfg.get("app_id") or ""),
+        )
+
     def get_or_create(self, text):
-        key = ("tts", text)
+        cfg = tts_config_snapshot()
+        key = ("tts", self._config_key(cfg), text)
         with self.lock:
             stream = self.d.get(key)
             if stream is not None:
@@ -1060,7 +1218,7 @@ class TTSStreamCache:
                     self.d.move_to_end(key)
                     return stream
                 self.d.pop(key, None)
-            stream = TTSStream(text, VOICE)
+            stream = TTSStream(text, cfg)
             self.d[key] = stream
             while len(self.d) > self.maxsize:
                 self.d.popitem(last=False)
@@ -1087,12 +1245,13 @@ class _LiveMp3Source(miniaudio.StreamableSource):
 
 
 class _PcmBuffer:
-    """解码线程写入 PCM，音频回调非阻塞地取走；暂时不够就补静音。"""
+    """解码线程写入 PCM，音频回调非阻塞地取走；缓冲区见底时补静音，但只统计真正播放的音频帧。"""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.buf = bytearray()
-        self.played_frames = 0
+        self.played_frames = 0  # 真正从缓冲区取走并交给设备的音频帧
+        self.padded_frames = 0  # 欠载时补出的静音帧
         self.underruns = 0
 
     def write(self, data):
@@ -1105,19 +1264,27 @@ class _PcmBuffer:
             if len(self.buf) >= n_bytes:
                 data = bytes(self.buf[:n_bytes])
                 del self.buf[:n_bytes]
-            else:
-                if not self.buf:
-                    self.underruns += 1
-                data = bytes(self.buf)
-                if len(data) < n_bytes:
-                    data += b"\x00" * (n_bytes - len(data))
-                self.buf.clear()
-            self.played_frames += frames
+                self.played_frames += frames
+                return data
+            real_bytes = len(self.buf) - (len(self.buf) % (2 * AUDIO_CHANNELS))
+            data = bytes(self.buf[:real_bytes])
+            self.buf.clear()
+            real_frames = real_bytes // (2 * AUDIO_CHANNELS)
+            pad_frames = frames - real_frames
+            if pad_frames > 0:
+                data += b"\x00" * (pad_frames * 2 * AUDIO_CHANNELS)
+                self.padded_frames += pad_frames
+                self.underruns += 1
+            self.played_frames += real_frames
             return data
 
     def remaining_bytes(self):
         with self.lock:
             return len(self.buf)
+
+    def buffered_frames(self):
+        with self.lock:
+            return len(self.buf) // (2 * AUDIO_CHANNELS)
 
 
 class PlaybackSession:
@@ -1130,7 +1297,14 @@ class PlaybackSession:
         self.pcm = _PcmBuffer()
         self.source = _LiveMp3Source(stream.open_reader(), self.cancel_event)
         self.cbgen = None
-        self.device_started = False
+        self.device_started = False  # 是否已经成功开始过（用于统计）
+        self.device_running = False  # 当前设备是否正在走音频回调
+        self.decode_done = False
+        self.paused_underrun = False
+        self.pause_t0 = 0.0
+        self.pause_count = 0
+        self.resume_count = 0
+        self.stop_watch = threading.Event()
 
     def cancel(self):
         self.cancel_event.set()
@@ -1568,6 +1742,264 @@ class Popup(QWidget):
             return None
 
 
+# ---------------- 语音设置弹窗 ----------------
+class SettingsDialog(QDialog):
+    test_done = Signal(bool, str)
+
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowTitle("语音服务设置")
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.setMinimumWidth(560)
+        self._testing = False
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {BG}; color: {TEXT}; }}"
+            f"QLabel {{ color: {TEXT}; font-family: 'Microsoft YaHei UI'; font-size: 9.5pt; }}"
+            f"QLabel#hint {{ color: {MUTED}; font-size: 9pt; }}"
+            f"QLineEdit, QComboBox, QDoubleSpinBox {{ background-color: #3A3A40; color: {TEXT}; "
+            f"border: 1px solid #55555C; border-radius: 6px; padding: 5px 8px; "
+            f"font-family: 'Microsoft YaHei UI'; font-size: 9.5pt; }}"
+            f"QLineEdit:disabled, QComboBox:disabled, QDoubleSpinBox:disabled {{ color: #77777E; background-color: #323237; }}"
+            f"QComboBox QAbstractItemView {{ background-color: #3A3A40; color: {TEXT}; "
+            f"selection-background-color: #4A5A8A; border: 1px solid #55555C; }}"
+            f"QCheckBox {{ color: {TEXT}; font-family: 'Microsoft YaHei UI'; font-size: 9.5pt; }}"
+            f"QPushButton {{ color: #E8E8EC; background-color: #3A3A40; border: 1px solid #55555C; "
+            f"border-radius: 7px; padding: 6px 16px; font-family: 'Microsoft YaHei UI'; font-size: 9.5pt; }}"
+            f"QPushButton:hover {{ background-color: #47474E; }}"
+            f"QPushButton:disabled {{ color: #77777E; }}"
+            f"QPushButton#primary {{ color: #0E1F16; background-color: {GREEN}; border: 1px solid {GREEN}; font-weight: 600; }}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 14)
+        lay.setSpacing(10)
+
+        hint = QLabel(
+            "朗读默认使用腾讯云「通用语音合成 · 精品音色」，消耗已领取的 800 万字符免费资源包。\n"
+            "密钥只保存在本机 %LOCALAPPDATA%\\ChatGPTReadAloud\\settings.json，不会上传到其他地方。"
+        )
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItem("腾讯云语音合成（推荐，使用已领免费资源包）", "tencent")
+        self.provider_combo.addItem("微软 Edge 免费语音（备用）", "edge")
+        form.addRow("语音服务", self.provider_combo)
+
+        self.secret_id_edit = QLineEdit()
+        self.secret_id_edit.setPlaceholderText("腾讯云 API 密钥 SecretId（AKID 开头）")
+        form.addRow("SecretId", self.secret_id_edit)
+
+        self.secret_key_edit = QLineEdit()
+        self.secret_key_edit.setEchoMode(QLineEdit.Password)
+        self.secret_key_edit.setPlaceholderText("腾讯云 API 密钥 SecretKey")
+        form.addRow("SecretKey", self.secret_key_edit)
+
+        self.app_id_edit = QLineEdit()
+        self.app_id_edit.setPlaceholderText("纯数字账号 AppID，可在 API 密钥管理页看到")
+        form.addRow("AppId", self.app_id_edit)
+
+        self.voice_combo = QComboBox()
+        for vid, label in VOICE_OPTIONS:
+            self.voice_combo.addItem(label + "（消耗精品免费包）", int(vid))
+        form.addRow("朗读音色", self.voice_combo)
+
+        self.speed_spin = QDoubleSpinBox()
+        self.speed_spin.setRange(-2.0, 6.0)
+        self.speed_spin.setSingleStep(0.1)
+        self.speed_spin.setDecimals(2)
+        self.speed_spin.setToolTip("0 为正常语速；正数加快，负数放慢")
+        form.addRow("语速（0 正常）", self.speed_spin)
+
+        self.volume_spin = QDoubleSpinBox()
+        self.volume_spin.setRange(-10.0, 10.0)
+        self.volume_spin.setSingleStep(0.5)
+        self.volume_spin.setDecimals(1)
+        self.volume_spin.setToolTip("0 为正常音量；正数变大，负数变小")
+        form.addRow("音量（0 正常）", self.volume_spin)
+
+        self.fallback_check = QCheckBox("腾讯云失败时自动回退到 Edge 免费语音，尽量不中断朗读")
+        form.addRow("", self.fallback_check)
+        lay.addLayout(form)
+
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("hint")
+        self.status_label.setWordWrap(True)
+        self.status_label.setMinimumHeight(34)
+        lay.addWidget(self.status_label)
+
+        row = QHBoxLayout()
+        self.test_btn = QPushButton("测试并试听")
+        self.test_btn.clicked.connect(self._on_test)
+        row.addWidget(self.test_btn)
+        row.addStretch(1)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn = QPushButton("保存")
+        self.save_btn.setObjectName("primary")
+        self.save_btn.clicked.connect(self._on_save)
+        row.addWidget(self.cancel_btn)
+        row.addWidget(self.save_btn)
+        lay.addLayout(row)
+
+        self.provider_combo.currentIndexChanged.connect(self._sync_enabled)
+        self.test_done.connect(self._on_test_done)
+
+    def load_values(self, cfg):
+        idx = self.provider_combo.findData(cfg.get("provider") or "tencent")
+        self.provider_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.secret_id_edit.setText(str(cfg.get("secret_id") or ""))
+        self.secret_key_edit.setText(str(cfg.get("secret_key") or ""))
+        self.app_id_edit.setText(str(cfg.get("app_id") or ""))
+        try:
+            vt = int(cfg.get("voice_type") or DEFAULT_VOICE_TYPE)
+        except (TypeError, ValueError):
+            vt = DEFAULT_VOICE_TYPE
+        vi = self.voice_combo.findData(vt)
+        if vi < 0:
+            self.voice_combo.addItem(voice_label(vt), vt)
+            vi = self.voice_combo.findData(vt)
+        self.voice_combo.setCurrentIndex(vi)
+        self.speed_spin.setValue(float(cfg.get("speed") or 0.0))
+        self.volume_spin.setValue(float(cfg.get("volume") or 0.0))
+        self.fallback_check.setChecked(bool(cfg.get("fallback_edge", True)))
+        self._sync_enabled()
+        self.status_label.setText("")
+
+    def _sync_enabled(self):
+        tencent = self.provider_combo.currentData() == "tencent"
+        for w in (self.secret_id_edit, self.secret_key_edit, self.app_id_edit,
+                  self.voice_combo, self.speed_spin, self.volume_spin, self.fallback_check):
+            w.setEnabled(tencent)
+
+    def values(self):
+        return {
+            "provider": self.provider_combo.currentData() or "tencent",
+            "secret_id": self.secret_id_edit.text().strip(),
+            "secret_key": self.secret_key_edit.text().strip(),
+            "app_id": self.app_id_edit.text().strip(),
+            "voice_type": int(self.voice_combo.currentData() or DEFAULT_VOICE_TYPE),
+            "speed": round(float(self.speed_spin.value()), 2),
+            "volume": round(float(self.volume_spin.value()), 1),
+            "fallback_edge": bool(self.fallback_check.isChecked()),
+        }
+
+    def _set_status(self, text, color=MUTED):
+        self.status_label.setStyleSheet(
+            f"color: {color}; font-family: 'Microsoft YaHei UI'; font-size: 9pt; background: transparent;"
+        )
+        self.status_label.setText(text)
+
+    def _on_save(self):
+        vals = self.values()
+        err = validate_tts_config(vals)
+        if err:
+            self._set_status(err, RED)
+            return
+        self.accept()
+
+    def _on_test(self):
+        if self._testing:
+            return
+        vals = self.values()
+        err = validate_tts_config(vals)
+        if err:
+            self._set_status(err, RED)
+            return
+        self._testing = True
+        self.test_btn.setEnabled(False)
+        self._set_status("正在合成试听语音…", AMBER)
+        threading.Thread(target=self._test_worker, args=(vals,), daemon=True).start()
+
+    @staticmethod
+    def _edge_sample(text):
+        async def collect():
+            buf = bytearray()
+            comm = edge_tts.Communicate(text, EDGE_VOICE, rate="+0%", volume="+0%", pitch="+0Hz")
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    buf.extend(chunk["data"])
+            return bytes(buf)
+        return asyncio.run(collect())
+
+    @staticmethod
+    def _play_mp3_bytes(audio):
+        decoded = miniaudio.decode(
+            audio,
+            output_format=miniaudio.SampleFormat.SIGNED16,
+            nchannels=AUDIO_CHANNELS,
+            sample_rate=AUDIO_SAMPLE_RATE,
+        )
+        samples = decoded.samples
+        raw = samples.tobytes() if hasattr(samples, "tobytes") else bytes(samples)
+        if not raw:
+            raise RuntimeError("没有解码出音频")
+        dev = miniaudio.PlaybackDevice(
+            output_format=miniaudio.SampleFormat.SIGNED16,
+            nchannels=AUDIO_CHANNELS,
+            sample_rate=AUDIO_SAMPLE_RATE,
+            buffersize_msec=80,
+        )
+
+        def gen():
+            n = yield b""
+            pos = 0
+            while pos < len(raw):
+                end = min(len(raw), pos + n * 2 * AUDIO_CHANNELS)
+                chunk = raw[pos:end]
+                if len(chunk) < n * 2 * AUDIO_CHANNELS:
+                    chunk += b"\x00" * (n * 2 * AUDIO_CHANNELS - len(chunk))
+                pos = end
+                n = yield chunk
+            while True:
+                n = yield b"\x00" * (n * 2 * AUDIO_CHANNELS)
+
+        cbgen = gen()
+        next(cbgen)
+        try:
+            dev.start(cbgen)
+            time.sleep(len(raw) / (2 * AUDIO_CHANNELS * AUDIO_SAMPLE_RATE) + 0.25)
+        finally:
+            try:
+                dev.stop()
+            except Exception:
+                pass
+            try:
+                cbgen.close()
+            except Exception:
+                pass
+            try:
+                dev.close()
+            except Exception:
+                pass
+
+    def _test_worker(self, vals):
+        try:
+            sample = "A sleek rescue craft waited offshore, ready to launch at first light."
+            if vals.get("provider") == "tencent":
+                audio = synthesize_tencent_bytes(sample, vals, timeout=15.0)
+                label = "腾讯云 · " + voice_label(vals.get("voice_type"))
+            else:
+                audio = self._edge_sample(sample)
+                label = "Edge 免费语音"
+            if not audio:
+                raise RuntimeError("没有收到音频")
+            self._play_mp3_bytes(audio)
+            self.test_done.emit(True, "试听成功：" + label)
+        except Exception as e:
+            self.test_done.emit(False, "试听失败：" + safe_error(e, vals)[:180])
+
+    def _on_test_done(self, ok, msg):
+        self._testing = False
+        self.test_btn.setEnabled(True)
+        self._set_status(msg, GREEN if ok else RED)
+
+
 # ---------------- 主程序 ----------------
 class App:
     def __init__(self, qt_app):
@@ -1604,6 +2036,12 @@ class App:
         self.trans_cache = FutureCache(40)
         self.rich_cache = FutureCache(40)
         self.tts_cache = TTSStreamCache(30)
+        self.settings_dialog = None
+        self._pending_prefetch_text = None
+        self.prefetch_timer = QTimer()
+        self.prefetch_timer.setSingleShot(True)
+        self.prefetch_timer.setInterval(350)
+        self.prefetch_timer.timeout.connect(self._fire_prefetch)
 
         self.popup = Popup(on_close=self.on_close, on_speaker=self.on_speaker, on_copy=self.on_copy)
 
@@ -1671,6 +2109,7 @@ class App:
 
         items = [
             pystray.MenuItem(lambda item: "恢复划词朗读" if self.paused else "暂停划词朗读", on_toggle_pause),
+            pystray.MenuItem("语音设置…", lambda icon, item: self.evq.put(("open_settings",))),
             pystray.Menu.SEPARATOR,
         ]
         for key, label, _ in TARGET_APPS:
@@ -1693,6 +2132,51 @@ class App:
             self.tray.update_menu()
         except Exception as e:
             log.info("tray refresh failed: %r", e)
+
+    # ---- 语音设置 ----
+    def _open_settings(self):
+        try:
+            if self.settings_dialog is not None and self.settings_dialog.isVisible():
+                self.settings_dialog.raise_()
+                self.settings_dialog.activateWindow()
+                return
+        except Exception:
+            self.settings_dialog = None
+        dlg = SettingsDialog()
+        dlg.load_values(dict(_tts_config))
+        dlg.accepted.connect(lambda d=dlg: self._apply_settings(d))
+        dlg.finished.connect(lambda _result, d=dlg: self._settings_closed(d))
+        self.settings_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _settings_closed(self, dlg):
+        if self.settings_dialog is dlg:
+            self.settings_dialog = None
+        try:
+            dlg.deleteLater()
+        except Exception:
+            pass
+
+    def _apply_settings(self, dlg):
+        vals = dlg.values()
+        err = validate_tts_config(vals)
+        if err:
+            log.info("tts settings rejected: invalid config")
+            return
+        self.prefetch_timer.stop()
+        self._pending_prefetch_text = None
+        self._abort_current()
+        self._clear_caches()
+        self.popup.hide_popup()
+        _tts_config.update(_normalize_tts_config(vals))
+        save_settings()
+        log.info(
+            "tts settings updated: provider=%s voice=%s tencent_ready=%s fallback_edge=%s",
+            _tts_config.get("provider"), _tts_config.get("voice_type"),
+            tencent_configured(), _tts_config.get("fallback_edge"),
+        )
 
     # ---- 输入监听（后台线程 -> 队列） ----
     def _on_mouse_click(self, x, y, button, pressed):
@@ -1727,6 +2211,8 @@ class App:
                 self.popup.hide_popup()
             log.info("paused=%s", self.paused)
             self._refresh_tray()
+        elif kind == "open_settings":
+            self._open_settings()
         elif kind == "toggle_target":
             key = ev[1]
             _enabled_targets[key] = not _enabled_targets.get(key, True)
@@ -1760,6 +2246,8 @@ class App:
             return
         self.ignore_drag = False
         self.prefetch_token += 1  # 作废上一次点击遗留的预加载任务
+        self.prefetch_timer.stop()
+        self._pending_prefetch_text = None
         if not is_target_foreground():
             # 点其他窗口的空白处：收起卡片，正在读的继续读完
             self.dragging = False
@@ -1817,8 +2305,20 @@ class App:
             text, rect = sel
             if len(text) >= 1 and text != self.drag_last_text:
                 self.drag_last_text = text
-                self.prefetch(text)
+                self._schedule_prefetch(text)
         QTimer.singleShot(110, lambda s=serial: self._poll_drag(s))
+
+    def _schedule_prefetch(self, text):
+        """拖动选区时防抖：选区稳定 350ms 才真正发预加载请求，避免每个中间选区都扣腾讯云字数。"""
+        self._pending_prefetch_text = text
+        self.prefetch_timer.start()
+
+    def _fire_prefetch(self):
+        text = self._pending_prefetch_text
+        self._pending_prefetch_text = None
+        if self.paused or not self.dragging or not text or text != self.drag_last_text:
+            return
+        self.prefetch(text)
 
     def _finalize_selection(self, serial):
         if self.paused or serial != self.drag_serial or self.dragging:
@@ -2359,7 +2859,12 @@ class App:
         self.play_token += 1
         token = self.play_token
         t0 = _t()
-        if stream.is_complete():
+        cached = stream.is_complete()
+        log.info(
+            "tts dispatch chars=%d requested=%s cached=%s used=%s",
+            len(stream.text), stream.requested_provider, cached, stream.provider_used,
+        )
+        if cached:
             self.popup.update_status(gen, "正在朗读…", GREEN)
         else:
             self.popup.update_status(gen, "正在加载语音…", AMBER)
@@ -2380,14 +2885,15 @@ class App:
                 log.info("tts/audio failed: %r", e)
                 self.uiq.put(("play_error", gen, token, "朗读失败，再点喇叭重试"))
         finally:
+            session.stop_watch.set()
             with self.audio_lock:
                 if self.playback is session:
-                    if session.device_started and self.audio_device is not None:
+                    if session.device_running and self.audio_device is not None:
                         try:
                             self.audio_device.stop()
                         except Exception:
                             pass
-                        session.device_started = False
+                        session.device_running = False
                     self.playback = None
             if session.cbgen is not None:
                 try:
@@ -2401,6 +2907,7 @@ class App:
             raise RuntimeError("audio device unavailable: %r" % (self.audio_error,))
         pcm = session.pcm
         gen, token, t0 = session.gen, session.token, session.t0
+        stop_watch = session.stop_watch
 
         def audio_callback():
             n = yield b""
@@ -2412,6 +2919,84 @@ class App:
         next(cbgen)
         session.cbgen = cbgen
         decoder = None
+        total_frames = 0
+        started = False
+        prefill_bytes = AUDIO_PREFILL_FRAMES * 2 * AUDIO_CHANNELS
+
+        def start_or_resume_device():
+            nonlocal started
+            with self.audio_lock:
+                if self._playback_invalid(session):
+                    raise _PlaybackCancelled()
+                if session.device_running:
+                    return
+                self.audio_device.start(cbgen)
+                session.device_running = True
+                session.device_started = True
+            if not started:
+                started = True
+                self.uiq.put(("play_started", gen, token))
+                log_t("audio started", t0)
+
+        def watchdog():
+            """播放中缓冲区见底时先暂停音频设备，等重新攒够再恢复，避免用静音硬撑导致声音变慢发飘。"""
+            while not stop_watch.is_set() and not self._playback_invalid(session):
+                time.sleep(0.015)
+                if not session.device_started or session.decode_done:
+                    continue
+                if session.paused_underrun:
+                    wait_deadline = time.perf_counter() + 30.0
+                    while not stop_watch.is_set() and not self._playback_invalid(session):
+                        if session.decode_done or pcm.buffered_frames() >= AUDIO_RESUME_FRAMES:
+                            break
+                        if time.perf_counter() > wait_deadline:
+                            break
+                        time.sleep(0.02)
+                    if stop_watch.is_set() or self._playback_invalid(session) or session.decode_done:
+                        continue
+                    if pcm.buffered_frames() <= 0:
+                        continue
+                    with self.audio_lock:
+                        if stop_watch.is_set() or self._playback_invalid(session) or session.decode_done:
+                            continue
+                        if not session.device_running:
+                            try:
+                                self.audio_device.start(cbgen)
+                                session.device_running = True
+                            except Exception as e:
+                                log.info("audio resume failed: %r", e)
+                                return
+                    session.paused_underrun = False
+                    session.resume_count += 1
+                    log.info(
+                        "audio resumed after rebuffer wait_ms=%d buf_ms=%d paused_times=%d",
+                        round((time.perf_counter() - session.pause_t0) * 1000),
+                        pcm.buffered_frames() * 1000 // AUDIO_SAMPLE_RATE,
+                        session.pause_count,
+                    )
+                    continue
+                if pcm.buffered_frames() < AUDIO_LOW_FRAMES:
+                    paused = False
+                    with self.audio_lock:
+                        if stop_watch.is_set() or self._playback_invalid(session) or session.decode_done:
+                            continue
+                        if session.device_running and pcm.buffered_frames() < AUDIO_LOW_FRAMES:
+                            try:
+                                self.audio_device.stop()
+                            except Exception as e:
+                                log.info("audio pause failed: %r", e)
+                            session.device_running = False
+                            paused = True
+                    if paused:
+                        session.paused_underrun = True
+                        session.pause_t0 = time.perf_counter()
+                        session.pause_count += 1
+                        log.info(
+                            "audio buffer low -> paused device buf_ms=%d paused_times=%d",
+                            pcm.buffered_frames() * 1000 // AUDIO_SAMPLE_RATE,
+                            session.pause_count,
+                        )
+
         try:
             decoder = miniaudio.stream_any(
                 session.source,
@@ -2421,25 +3006,7 @@ class App:
                 sample_rate=AUDIO_SAMPLE_RATE,
                 frames_to_read=1024,
             )
-
-            prefill_bytes = AUDIO_PREFILL_FRAMES * 2 * AUDIO_CHANNELS
-            total_frames = 0
-            started = False
-
-            def start_device():
-                nonlocal started
-                if started:
-                    return
-                if self._playback_invalid(session):
-                    raise _PlaybackCancelled()
-                with self.audio_lock:
-                    if self._playback_invalid(session):
-                        raise _PlaybackCancelled()
-                    self.audio_device.start(cbgen)
-                    session.device_started = True
-                started = True
-                self.uiq.put(("play_started", gen, token))
-                log_t("audio started", t0)
+            threading.Thread(target=watchdog, name="audio-watchdog", daemon=True).start()
 
             for samples in decoder:
                 if self._playback_invalid(session):
@@ -2449,8 +3016,9 @@ class App:
                 pcm.write(samples.tobytes())
                 total_frames += len(samples) // AUDIO_CHANNELS
                 if not started and pcm.remaining_bytes() >= prefill_bytes:
-                    start_device()
+                    start_or_resume_device()
 
+            session.decode_done = True
             if self._playback_invalid(session):
                 raise _PlaybackCancelled()
             if total_frames <= 0:
@@ -2458,7 +3026,18 @@ class App:
             if not started:
                 if pcm.remaining_bytes() <= 0:
                     raise RuntimeError("no audio decoded")
-                start_device()
+                start_or_resume_device()
+            elif (session.paused_underrun or not session.device_running) and pcm.buffered_frames() > 0:
+                with self.audio_lock:
+                    if not self._playback_invalid(session) and not session.device_running:
+                        self.audio_device.start(cbgen)
+                        session.device_running = True
+                        session.resume_count += 1
+                        log.info(
+                            "audio resumed after decode finished buf_ms=%d",
+                            pcm.buffered_frames() * 1000 // AUDIO_SAMPLE_RATE,
+                        )
+                session.paused_underrun = False
 
             while not self._playback_invalid(session):
                 if pcm.remaining_bytes() == 0 and pcm.played_frames >= total_frames:
@@ -2475,13 +3054,24 @@ class App:
                 time.sleep(0.02)
 
             with self.audio_lock:
-                if self.playback is session and session.device_started:
+                if self.playback is session and session.device_running:
                     self.audio_device.stop()
-                    session.device_started = False
+                    session.device_running = False
             if not self._playback_invalid(session):
+                log.info(
+                    "playback summary chars=%d provider=%s audio_ms=%d wall_ms=%d first_audio_ms=%s "
+                    "prefill_ms=%d paused_times=%d resumed_times=%d underruns=%d pad_ms=%d",
+                    len(session.stream.text), getattr(session.stream, "provider_used", None),
+                    total_frames * 1000 // AUDIO_SAMPLE_RATE, round((_t() - t0) * 1000),
+                    session.stream.stats.get("first_audio_ms"),
+                    AUDIO_PREFILL_FRAMES * 1000 // AUDIO_SAMPLE_RATE,
+                    session.pause_count, session.resume_count, pcm.underruns,
+                    pcm.padded_frames * 1000 // AUDIO_SAMPLE_RATE,
+                )
                 self.uiq.put(("play_finished", gen, token))
                 log_t("audio finished", t0)
         finally:
+            stop_watch.set()
             if decoder is not None:
                 try:
                     decoder.close()
